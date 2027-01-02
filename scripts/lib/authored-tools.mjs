@@ -56,6 +56,17 @@ function words(list) {
   return list.split(",").map((part) => part.trim().split(/\s+/)[0]).filter(Boolean);
 }
 
+export function jsImports(text) {
+  // Skip standalone comments, including the import examples at the top of this file.
+  const source = text.replace(/^[ \t]*(?:\/\/[^\r\n]*|\/\*[\s\S]*?\*\/)/gm, "");
+  const names = [];
+  for (const match of source.matchAll(/(?:\bfrom|\bimport|\brequire\s*\()\s*\(?\s*["']([^"'\n]+)["']/g)) {
+    const name = npmPackage(match[1]);
+    if (name) names.push(name);
+  }
+  return names;
+}
+
 const EXTRACT = {
   python(text) {
     const names = [];
@@ -69,14 +80,7 @@ const EXTRACT = {
     }
     return names;
   },
-  js(text) {
-    const names = [];
-    for (const match of text.matchAll(/(?:\bfrom|\bimport|\brequire\s*\()\s*\(?\s*["']([^"'\n]+)["']/g)) {
-      const name = npmPackage(match[1]);
-      if (name) names.push(name);
-    }
-    return names;
-  },
+  js: jsImports,
   cpp(text) {
     return [...text.matchAll(/^[ \t]*#[ \t]*(?:include|import)[ \t]*[<"]([^>"\n]+)[>"]/gm)].map((match) => match[1].split("/")[0].replace(/\.(h|hh|hpp|hxx|cuh)$/i, ""));
   },

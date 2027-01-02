@@ -2,11 +2,25 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import test from "node:test";
 import { aggregateHistory, parseLog } from "../scripts/lib/authored-languages.mjs";
-import { rankTools, scoreTools } from "../scripts/lib/authored-tools.mjs";
+import { jsImports, rankTools, scoreTools } from "../scripts/lib/authored-tools.mjs";
 
 const toolMap = JSON.parse(readFileSync(new URL("../scripts/tool-map.json", import.meta.url), "utf8"));
 const now = Date.parse("2027-01-02T12:00:00Z") / 1000;
 const today = now - 12 * 3600;
+
+test("example imports in JS comments do not create tool activity", () => {
+  const sample = [
+    '  // import Example from "commented-out"',
+    '/** Example:',
+    ' * require("docs-only")',
+    ' */',
+    'import { value } from "real-package/subpath"',
+    'const lib = await import("@sample/lib")',
+  ].join("\n");
+  assert.deepEqual(jsImports(sample), ["real-package", "@sample/lib"]);
+  const scanner = readFileSync(new URL("../scripts/lib/authored-tools.mjs", import.meta.url), "utf8");
+  assert.ok(!jsImports(scanner).includes("react"));
+});
 
 test("only tool activity expires at the UTC boundary, including across years", () => {
   const start = today - 29 * 86400;
