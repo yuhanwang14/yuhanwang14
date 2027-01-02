@@ -9,9 +9,8 @@
 // Language shares count the lines the account has written itself, across every repository
 // PROFILE_STATS_TOKEN can read, private and organization repositories included
 // (see lib/authored-languages.mjs). Without that token the languages plate is left as it was.
-// The stack under the languages lists the tools that code imports, grouped as in
-// scripts/tool-map.json and ranked by the lines written in files that use each one
-// (see lib/authored-tools.mjs).
+// The stack ranks imported tools by recent activity (see lib/authored-tools.mjs).
+// The language shares above it use all history.
 //
 // scripts/profile.config.json controls both plates:
 //   chart.bucket            "day" | "week" | "month"     size of each bar
@@ -23,13 +22,13 @@
 //   languages.importLimit   commits adding more lines than this count as bulk imports
 //   languages.exclude       language names left out of the shares
 //   tools.perGroup          tools per group, most used first (1-4)
-//   tools.groups            most groups to show (1-8); the groups with the fewest lines go first
-//   tools.minLines          lines a tool needs, written in files that use it, to be listed
+//   tools.minLines          minimum additions in the recent window, before weighting
 //   tools.exclude           tool names left out
 
 import { mkdir, readFile, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { measureAuthoredLanguages } from "./lib/authored-languages.mjs";
+import { TOOL_WINDOW_DAYS, compareTools, rankTools } from "./lib/authored-tools.mjs";
 import { MARGIN, THEMES, WIDTH, drawFrame, drawLabel, drawText, measure, round, svgDocument } from "./lib/plate.mjs";
 
 const LOGIN = process.env.PROFILE_LOGIN || "yuhanwang14";
@@ -43,7 +42,7 @@ const MONTHS = ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "
 const DEFAULTS = {
   chart: { bucket: "week", periods: 52, showBars: true, line: "average", averageWindow: 4 },
   languages: { count: 8, importLimit: 8000, exclude: [] },
-  tools: { perGroup: 4, groups: 8, minLines: 1500, exclude: [] },
+  tools: { perGroup: 4, minLines: 100, exclude: [] },
 };
 
 // ---------------------------------------------------------------- data
@@ -112,7 +111,6 @@ async function loadConfig() {
   languages.importLimit = clamp(languages.importLimit, 500, 1000000, DEFAULTS.languages.importLimit);
   const tools = Object.assign({}, DEFAULTS.tools, overrides.tools);
   tools.perGroup = clamp(tools.perGroup, 1, 4, DEFAULTS.tools.perGroup);
-  tools.groups = clamp(tools.groups, 1, 8, DEFAULTS.tools.groups);
   tools.minLines = clamp(tools.minLines, 0, 10000000, DEFAULTS.tools.minLines);
   tools.exclude = Array.isArray(tools.exclude) ? tools.exclude : [];
   return { chart, languages, tools };
@@ -161,33 +159,29 @@ function rankLanguages(totals, config) {
   };
 }
 
-// Groups keep the order of tool-map.json and list their tools by lines written with them.
-// A group with no tool above minLines is left out; when more groups qualify than the config
-// allows, the groups whose top tool has the fewest lines go.
-function rankTools(weights, toolMap, config) {
-  const excluded = new Set(config.exclude);
-  const groupOf = new Map((toolMap.tools || []).map((tool) => [tool.name, tool.group]));
-  const groups = (toolMap.groups || [])
-    .map((name) => {
-      const ranked = [...weights.entries()]
-        .filter(([tool, weight]) => groupOf.get(tool) === name && weight.lines >= config.minLines && !excluded.has(tool))
-        .sort((a, b) => b[1].lines - a[1].lines || a[0].localeCompare(b[0]))
-        .slice(0, config.perGroup);
-      return { name, tools: ranked.map(([tool]) => tool), lead: ranked.length ? ranked[0][1].lines : 0 };
-    })
-    .filter((group) => group.tools.length > 0);
-  const kept = new Set([...groups].sort((a, b) => b.lead - a.lead).slice(0, config.groups).map((group) => group.name));
-  return groups.filter((group) => kept.has(group.name));
-}
+const STACK = { firstRow: 66, rowHeight: 30, size: 17, gap: 40 };
 
-// The stack is a table: group labels in the left column, tools on a grid of fixed columns
-// whose third column lines up with the second column of languages above.
-const STACK = { x: MARGIN + 100, column: 160, rowHeight: 30, size: 17 };
-
-function stackFontSize(groups) {
-  const widest = Math.max(0, ...groups.flatMap((group) => group.tools.map((tool) => measure(tool, "display", STACK.size).width)));
-  const room = STACK.column - 20;
-  return widest > room ? Math.floor((STACK.size * room) / widest) : STACK.size;
+function drawStack(body, stack, heading, columnWidth, theme) {
+  const { gap } = STACK;
+  // Align each pair of categories with the language column above it.
+  const width = stack.length === 4 ? (columnWidth - gap) / 2 : (WIDTH - 2 * MARGIN + gap) / stack.length - gap;
+  const room = width - measure(TOOL_WINDOW_DAYS + "d", "mono", 11).width - 10;
+  const widest = Math.max(...stack.flatMap((group) => group.tools.map((tool) => measure(tool.name, "display", STACK.size).width)));
+  const size = Math.min(STACK.size, Math.floor(STACK.size * room / widest));
+  body.push("  " + drawLabel("Tech stack", { theme, x: MARGIN, y: heading }));
+  body.push("  " + drawLabel("Active days · Last " + TOOL_WINDOW_DAYS + " days", { theme, x: WIDTH - MARGIN, y: heading, anchor: "end" }));
+  stack.forEach((group, column) => {
+    const x = stack.length === 4 && column >= 2
+      ? WIDTH - MARGIN - columnWidth + (column - 2) * (width + gap)
+      : MARGIN + column * (width + gap);
+    body.push("  " + drawLabel(group.name, { theme, x, y: heading + 34, fill: theme.text }));
+    group.tools.forEach(({ name, activeDays }, row) => {
+      const y = heading + STACK.firstRow + row * STACK.rowHeight;
+      const dayX = x + measure(name, "display", size).width + 10;
+      body.push("  " + drawText(name, { x, y, size, fill: theme.text }));
+      body.push("  " + drawText(activeDays + "d", { x: dayX, y: y - 1, font: "mono", size: 11, fill: theme.muted }));
+    });
+  });
 }
 
 function renderLanguages(ranking, repositoryCount, stack, theme) {
@@ -199,10 +193,10 @@ function renderLanguages(ranking, repositoryCount, stack, theme) {
   const rowHeight = 52;
   const firstBaseline = 84;
   const ruleY = firstBaseline + rows * rowHeight - 6.5;
-  const stackBaseline = ruleY + 36.5;
-  const stackSize = stackFontSize(stack);
-  const height = stack.length ? stackBaseline + (stack.length - 1) * STACK.rowHeight + 46 : ruleY + 16.5;
-  const summary = formatCompact(total) + " lines written · " + repositoryCount + " repositories";
+  const stackHeading = ruleY + 30.5;
+  const stackRows = Math.max(0, ...stack.map((group) => group.tools.length));
+  const height = stackRows ? stackHeading + STACK.firstRow + (stackRows - 1) * STACK.rowHeight + 46 : ruleY + 16.5;
+  const summary = formatCompact(total) + " lines · " + repositoryCount + " repositories · All time";
 
   const body = drawFrame(WIDTH, height, theme, { topLeft: "Languages", topRight: summary });
   languages.forEach((language, index) => {
@@ -220,19 +214,15 @@ function renderLanguages(ranking, repositoryCount, stack, theme) {
   });
   if (stack.length) {
     body.push('  <line x1="' + MARGIN + '" x2="' + (WIDTH - MARGIN) + '" y1="' + ruleY + '" y2="' + ruleY + '" stroke="' + theme.rule + '" />');
-    stack.forEach((group, row) => {
-      const y = stackBaseline + row * STACK.rowHeight;
-      body.push("  " + drawLabel(group.name, { theme, x: MARGIN, y: y - 1 }));
-      group.tools.forEach((tool, column) => {
-        body.push("  " + drawText(tool, { x: STACK.x + column * STACK.column, y, size: stackSize, fill: theme.text }));
-      });
-    });
+    drawStack(body, stack, stackHeading, columnWidth, theme);
   }
 
-  const description = "Lines of code written, by language: " +
+  const activity = stack.map((group) => group.name + ": " +
+    group.tools.map(({ name, activeDays }) => name + " (" + activeDays + "d)").join(", ")).join("; ");
+  const description = "All-time lines of code written, by language: " +
     languages.map((language) => language.name + " " + formatPercent(language.share) + " (" + formatNumber(language.lines) + " lines)").join(", ") +
     ". " + formatNumber(total) + " lines across " + repositoryCount + " repositories." +
-    (stack.length ? " Stack, by lines written with each tool: " + stack.map((group) => group.name + ": " + group.tools.join(", ")).join("; ") + "." : "");
+    (stack.length ? " Stack ranked by weighted activity over the last " + TOOL_WINDOW_DAYS + " days (d = active days): " + activity + "." : "");
   return svgDocument({ width: WIDTH, height, title: "Languages and tools I write code with", description, body });
 }
 
@@ -443,9 +433,9 @@ if (STATS_TOKEN) {
   const result = await measureAuthoredLanguages({ token: STATS_TOKEN, importLimit: config.languages.importLimit, toolMap, cacheDirectory: REPO_CACHE, log: (message) => console.log(message) });
   const ranking = rankLanguages(result.totals, config.languages);
   const stack = rankTools(result.tools, toolMap, config.tools);
-  console.log("Tools by lines written in files that use them: " +
-    ([...result.tools.entries()].sort((a, b) => b[1].lines - a[1].lines).map(([tool, weight]) => tool + " " + formatCompact(weight.lines) + "/" + weight.repositories).join(", ") || "none"));
-  console.log("Stack: " + (stack.map((group) => group.name + ": " + group.tools.join(", ")).join("; ") || "none"));
+  console.log("Tools over the last " + TOOL_WINDOW_DAYS + " days (score / active days / added lines / repositories): " +
+    ([...result.tools].sort(compareTools).map(([tool, weight]) => tool + " " + [weight.score.toFixed(1), weight.activeDays, formatCompact(weight.lines), weight.repositories].join("/")).join(", ") || "none"));
+  console.log("Stack: " + (stack.map((group) => group.name + ": " + group.tools.map((tool) => tool.name).join(", ")).join("; ") || "none"));
   if (ranking.total === 0) throw new Error("No authored code was found; check PROFILE_STATS_TOKEN.");
   for (const [name, theme] of Object.entries(THEMES)) files["languages-" + name + ".svg"] = renderLanguages(ranking, result.repositoryCount, stack, theme);
   console.log("Languages: " + ranking.languages.map((language) => language.name + " " + formatPercent(language.share)).join(", ") + " of " + formatNumber(ranking.total) + " lines");

@@ -1,6 +1,6 @@
 // Counts the lines of code the account has written, by language, across every repository
 // the token can see: personal, organization and collaborator repositories, private ones too.
-// It also weighs the tools that code is written with (see authored-tools.mjs).
+// Only the tool ranking is time-limited (see authored-tools.mjs).
 //
 // Each repository with commits authored by the account on its default branch is cloned,
 // and git log --numstat is read for those commits only. Lines added are summed by file
@@ -19,7 +19,7 @@ import { mkdir, mkdtemp, rename, rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { promisify } from "node:util";
-import { compileToolRules, weighTools } from "./authored-tools.mjs";
+import { TOOL_WINDOW_DAYS, compileToolRules, scoreTools, weighTools } from "./authored-tools.mjs";
 
 const run = promisify(execFile);
 
@@ -116,13 +116,14 @@ function normalizePath(raw) {
   return braced.includes(" => ") ? braced.split(" => ").pop() : braced;
 }
 
-// One entry per commit: lines added in total, by language, and by file.
-function parseLog(stdout, headerLanguage) {
+// Use the original author time (%at), so rebasing old work doesn't make it recent.
+export function parseLog(stdout, headerLanguage) {
   const commits = [];
   let commit = null;
   for (const line of stdout.split("\n")) {
     if (line.startsWith("@@")) {
-      commit = { sha: line.slice(2), total: 0, languages: new Map(), paths: new Map() };
+      const [sha, timestamp] = line.slice(2).split(" ");
+      commit = { sha, authoredAt: Number(timestamp), total: 0, languages: new Map(), paths: new Map() };
       commits.push(commit);
       continue;
     }
@@ -140,6 +141,40 @@ function parseLog(stdout, headerLanguage) {
   return commits;
 }
 
+// Deduplicate across forks before separating lifetime totals from recent activity.
+// Use one UTC day boundary across all repositories, including the current day.
+export function aggregateHistory(histories, importLimit, nowSeconds) {
+  const seen = new Set();
+  const totals = new Map();
+  const today = Math.floor(nowSeconds / 86400);
+  let skippedImports = 0;
+  let countedCommits = 0;
+  const recent = histories.map(({ directory, commits }) => {
+    const files = new Map();
+    for (const commit of commits) {
+      if (seen.has(commit.sha)) continue;
+      seen.add(commit.sha);
+      if (commit.total > importLimit) {
+        skippedImports += 1;
+        continue;
+      }
+      if (commit.total === 0) continue;
+      countedCommits += 1;
+      for (const [language, lines] of commit.languages) totals.set(language, (totals.get(language) || 0) + lines);
+
+      const age = today - Math.floor(commit.authoredAt / 86400);
+      if (!Number.isFinite(age) || commit.authoredAt > nowSeconds || age >= TOOL_WINDOW_DAYS) continue;
+      for (const [path, lines] of commit.paths) {
+        if (!files.has(path)) files.set(path, new Map());
+        const days = files.get(path);
+        days.set(age, (days.get(age) || 0) + lines);
+      }
+    }
+    return { directory, files };
+  });
+  return { totals, recent, skippedImports, countedCommits };
+}
+
 async function mapLimit(items, limit, worker) {
   const results = new Array(items.length);
   let next = 0;
@@ -155,6 +190,7 @@ async function mapLimit(items, limit, worker) {
 }
 
 export async function measureAuthoredLanguages({ token, importLimit = 8000, toolMap = {}, cacheDirectory = null, log = () => {} }) {
+  const nowSeconds = Math.floor(Date.now() / 1000);
   const graphql = createGraphql(token);
   const toolRules = compileToolRules(toolMap);
   const { repositories, emails } = await listRepositories(graphql);
@@ -170,11 +206,6 @@ export async function measureAuthoredLanguages({ token, importLimit = 8000, tool
     GIT_CONFIG_KEY_0: "http.https://github.com/.extraheader",
     GIT_CONFIG_VALUE_0: "AUTHORIZATION: basic " + encoded,
   });
-  const seen = new Set();
-  const totals = new Map();
-  const tools = new Map();
-  let skippedImports = 0;
-  let countedCommits = 0;
   let failed = 0;
   let unweighed = 0;
 
@@ -188,34 +219,19 @@ export async function measureAuthoredLanguages({ token, importLimit = 8000, tool
           await run("git", ["clone", "--bare", "--quiet", "--single-branch", "--no-tags", "https://github.com/" + repository.name + ".git", partial], { env: gitEnv, maxBuffer: 1 << 20 });
           await rename(partial, directory);
         }
-        const args = ["-C", directory, "log", "--no-merges", "--numstat", "--format=@@%H", "--fixed-strings", "-i"];
+        const args = ["-C", directory, "log", "--no-merges", "--numstat", "--format=@@%H %at", "--fixed-strings", "-i"];
         for (const email of emails) args.push("--author=" + email);
         const { stdout } = await run("git", args, { env: gitEnv, maxBuffer: 1 << 28 });
-        return { directory, commits: parseLog(stdout, repository.headerLanguage), files: new Map() };
+        return { directory, commits: parseLog(stdout, repository.headerLanguage) };
       } catch (error) {
         failed += 1;
         log("A repository could not be read (git exit code " + (typeof error.code === "number" ? error.code : "unknown") + ").");
-        return { directory, commits: [], files: new Map() };
+        return { directory, commits: [] };
       }
     });
 
-    // Each commit counts once, in the first repository that has it, unless it is a bulk import.
-    for (const history of histories) {
-      for (const commit of history.commits) {
-        if (seen.has(commit.sha)) continue;
-        seen.add(commit.sha);
-        if (commit.total > importLimit) {
-          skippedImports += 1;
-          continue;
-        }
-        if (commit.total === 0) continue;
-        countedCommits += 1;
-        for (const [language, lines] of commit.languages) totals.set(language, (totals.get(language) || 0) + lines);
-        for (const [path, lines] of commit.paths) history.files.set(path, (history.files.get(path) || 0) + lines);
-      }
-    }
-
-    const weights = await mapLimit(histories, 6, (history) =>
+    const { totals, recent, skippedImports, countedCommits } = aggregateHistory(histories, importLimit, nowSeconds);
+    const weights = await mapLimit(recent, 6, (history) =>
       history.files.size === 0
         ? new Map()
         : weighTools({ directory: history.directory, rules: toolRules, files: history.files, skip: isSkipped }).catch(() => {
@@ -223,20 +239,10 @@ export async function measureAuthoredLanguages({ token, importLimit = 8000, tool
             return new Map();
           }),
     );
-    for (const repositoryWeights of weights) {
-      for (const [tool, lines] of repositoryWeights) {
-        if (lines === 0) continue;
-        const entry = tools.get(tool) || { lines: 0, repositories: 0 };
-        entry.lines += lines;
-        entry.repositories += 1;
-        tools.set(tool, entry);
-      }
-    }
+    log("Counted commits: " + countedCommits + "; bulk imports skipped: " + skippedImports + "; repositories that failed to clone: " + failed);
+    if (unweighed) log("Repositories whose tools could not be read: " + unweighed);
+    return { totals, tools: scoreTools(weights), repositoryCount: repositories.length - failed, commitCount: countedCommits };
   } finally {
     if (!cacheDirectory) await rm(workspace, { recursive: true, force: true });
   }
-
-  log("Counted commits: " + countedCommits + "; bulk imports skipped: " + skippedImports + "; repositories that failed to clone: " + failed);
-  if (unweighed) log("Repositories whose tools could not be read: " + unweighed);
-  return { totals, tools, repositoryCount: repositories.length - failed, commitCount: countedCommits };
 }

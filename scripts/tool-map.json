@@ -1,5 +1,10 @@
 {
-  "groups": ["ML", "Vision", "Robotics", "Agents", "Markets", "Data", "Apps", "Systems"],
+  "sections": {
+    "AI & ML": ["ML", "Vision", "Robotics", "Agents"],
+    "Data": ["Markets", "Data"],
+    "Apps": ["Apps"],
+    "Systems": ["Systems"]
+  },
   "tools": [
     { "name": "PyTorch", "group": "ML", "python": ["torch", "torchvision", "torchaudio"], "cpp": ["torch", "ATen", "c10"] },
     { "name": "JAX", "group": "ML", "python": ["jax", "flax", "optax", "equinox"] },

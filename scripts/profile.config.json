@@ -13,8 +13,7 @@
   },
   "tools": {
     "perGroup": 4,
-    "groups": 8,
-    "minLines": 1500,
+    "minLines": 100,
     "exclude": []
   }
 }

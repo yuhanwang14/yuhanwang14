@@ -1,10 +1,8 @@
-// Finds the tools the account writes code with, weighted by how much of that code it wrote.
+// Finds tools in recently edited files, weighted by daily activity and recency.
 //
 // A file uses a tool when it imports it: "import torch", 'from "react"', "#include <opencv2/...>",
-// "use tokio::", "import SwiftUI". A tool's weight is the number of lines the account wrote in
-// files that use it, so tools rank by how much of the account's own code is built on them.
-// A library that is declared but barely touched ranks low, and build, test and CI tooling does
-// not show up at all, because application code never imports it.
+// "use tokio::", "import SwiftUI". A given path contributes at most once per tool, even
+// when it matches multiple imports or project rules.
 //
 // tool-map.json lists each tool with its group and the names it is imported by in each language
 // (python, js, cpp, rust, go, swift, jvm, dart). Dotted and slashed names match by prefix, so
@@ -23,6 +21,8 @@ import { promisify } from "node:util";
 
 const run = promisify(execFile);
 
+export const TOOL_WINDOW_DAYS = 30;
+const HALF_LIFE_DAYS = 14;
 const MAX_FILE_BYTES = 512 * 1024;
 const FAMILY_EXTENSIONS = {
   python: ["py", "pyi", "pyx"],
@@ -177,7 +177,8 @@ async function declaredPackages(directory, tree) {
   return declared;
 }
 
-// files maps each path to the lines the account wrote there. Returns a Map of tool to lines.
+// files maps paths to daily additions, keyed by age in UTC days (0 = today).
+// Return the same daily breakdown per tool.
 // Paths for which skip() is true (vendored or generated code) are ignored.
 export async function weighTools({ directory, rules, files, skip }) {
   const { stdout } = await run("git", ["-C", directory, "ls-tree", "-r", "-l", "-z", "HEAD"], { maxBuffer: 1 << 28 });
@@ -222,6 +223,57 @@ export async function weighTools({ directory, rules, files, skip }) {
   }
 
   const weights = new Map();
-  for (const [tool, paths] of uses) weights.set(tool, [...paths].reduce((sum, path) => sum + files.get(path), 0));
+  for (const [tool, paths] of uses) {
+    const days = new Map();
+    for (const path of paths) mergeDays(days, files.get(path));
+    weights.set(tool, days);
+  }
   return weights;
+}
+
+function mergeDays(target, source) {
+  for (const [age, lines] of source) target.set(age, (target.get(age) || 0) + lines);
+}
+
+// Pool each day's work across files and repositories before taking the square root.
+// Sustained use beats a one-off bulk edit, and splitting commits can't boost a score.
+export function scoreTools(repositories) {
+  const totals = new Map();
+  for (const weights of repositories) {
+    for (const [name, days] of weights) {
+      if (!totals.has(name)) totals.set(name, { days: new Map(), repositories: 0 });
+      const tool = totals.get(name);
+      mergeDays(tool.days, days);
+      tool.repositories += 1;
+    }
+  }
+  const scores = new Map();
+  for (const [name, tool] of totals) {
+    let lines = 0;
+    let score = 0;
+    for (const [age, added] of tool.days) {
+      lines += added;
+      score += Math.sqrt(added) * 2 ** (-age / HALF_LIFE_DAYS);
+    }
+    scores.set(name, { score, lines, activeDays: tool.days.size, repositories: tool.repositories });
+  }
+  return scores;
+}
+
+export function compareTools([a, left], [b, right]) {
+  return right.score - left.score || right.lines - left.lines || a.localeCompare(b);
+}
+
+// Merge related specialties before applying the display limit to each column.
+export function rankTools(weights, toolMap, config) {
+  const excluded = new Set(config.exclude);
+  const groupOf = new Map(toolMap.tools.map((tool) => [tool.name, tool.group]));
+  const ranked = [...weights]
+    .filter(([tool, weight]) => weight.lines >= config.minLines && !excluded.has(tool))
+    .sort(compareTools);
+  return Object.entries(toolMap.sections).flatMap(([name, groups]) => {
+    const tools = ranked.filter(([tool]) => groups.includes(groupOf.get(tool)))
+      .slice(0, config.perGroup).map(([name, { activeDays }]) => ({ name, activeDays }));
+    return tools.length ? [{ name, tools }] : [];
+  });
 }
